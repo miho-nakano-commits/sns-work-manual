@@ -1,6 +1,6 @@
 const TEMPLATE_SPREADSHEET_ID = "1NfHeZFICoyZkaCZAvLTOme_ehrMebp4vzH_DNnTCVHc";
 const DESTINATION_FOLDER_ID = "1AzesURMiWLwGfHL84A6R4qlu6BB1KU7C";
-const SPREADSHEET_MIME_TYPE = MimeType.GOOGLE_SHEETS;
+const SPREADSHEET_MIME_TYPE = "application/vnd.google-apps.spreadsheet";
 
 function doPost(e) {
   try {
@@ -14,15 +14,17 @@ function doPost(e) {
     try {
       const existing = findSpreadsheet_(fileName);
       if (existing) {
-        ensureAnyoneCanEdit_(existing);
-        return jsonResponse_({ ok: true, created: false, url: existing.getUrl() });
+        ensureAnyoneCanEdit_(existing.id);
+        return jsonResponse_({ ok: true, created: false, url: spreadsheetUrl_(existing.id) });
       }
 
-      const destination = DriveApp.getFolderById(DESTINATION_FOLDER_ID);
-      const template = DriveApp.getFileById(TEMPLATE_SPREADSHEET_ID);
-      const copied = template.makeCopy(fileName, destination);
-      ensureAnyoneCanEdit_(copied);
-      return jsonResponse_({ ok: true, created: true, url: copied.getUrl() });
+      const copied = Drive.Files.copy(
+        { name: fileName, parents: [DESTINATION_FOLDER_ID] },
+        TEMPLATE_SPREADSHEET_ID,
+        { supportsAllDrives: true, fields: "id,name,webViewLink" }
+      );
+      ensureAnyoneCanEdit_(copied.id);
+      return jsonResponse_({ ok: true, created: true, url: copied.webViewLink || spreadsheetUrl_(copied.id) });
     } finally {
       lock.releaseLock();
     }
@@ -33,7 +35,7 @@ function doPost(e) {
 }
 
 function verifySecret_(receivedSecret) {
-  if (typeof receivedSecret !== "string" || receivedSecret.length < 32) {
+  if (typeof receivedSecret !== "string" || !receivedSecret.trim()) {
     throw new Error("Unauthorized request");
   }
 
@@ -64,16 +66,61 @@ function buildFileName_(userName) {
 }
 
 function findSpreadsheet_(fileName) {
-  const files = DriveApp.getFolderById(DESTINATION_FOLDER_ID).getFilesByName(fileName);
-  while (files.hasNext()) {
-    const file = files.next();
-    if (!file.isTrashed() && file.getMimeType() === SPREADSHEET_MIME_TYPE) return file;
-  }
+  const query = [
+    "'" + escapeQueryValue_(DESTINATION_FOLDER_ID) + "' in parents",
+    "name = '" + escapeQueryValue_(fileName) + "'",
+    "mimeType = '" + SPREADSHEET_MIME_TYPE + "'",
+    "trashed = false"
+  ].join(" and ");
+  let pageToken;
+  do {
+    const result = Drive.Files.list({
+      q: query,
+      spaces: "drive",
+      pageSize: 100,
+      pageToken: pageToken,
+      includeItemsFromAllDrives: true,
+      supportsAllDrives: true,
+      fields: "nextPageToken,files(id,name,webViewLink)"
+    });
+    if (result.files && result.files.length > 0) return result.files[0];
+    pageToken = result.nextPageToken;
+  } while (pageToken);
   return null;
 }
 
-function ensureAnyoneCanEdit_(file) {
-  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.EDIT);
+function ensureAnyoneCanEdit_(fileId) {
+  const result = Drive.Permissions.list(fileId, {
+    supportsAllDrives: true,
+    fields: "permissions(id,type,role,allowFileDiscovery)"
+  });
+  const anyonePermission = (result.permissions || []).find(function(permission) {
+    return permission.type === "anyone";
+  });
+  if (anyonePermission) {
+    if (anyonePermission.role !== "writer" || anyonePermission.allowFileDiscovery !== false) {
+      Drive.Permissions.update(
+        { role: "writer", allowFileDiscovery: false },
+        fileId,
+        anyonePermission.id,
+        { supportsAllDrives: true, fields: "id,type,role,allowFileDiscovery" }
+      );
+    }
+    return;
+  }
+  Drive.Permissions.create(
+    { type: "anyone", role: "writer", allowFileDiscovery: false },
+    fileId,
+    { supportsAllDrives: true, fields: "id,type,role,allowFileDiscovery" }
+  );
+}
+
+function spreadsheetUrl_(fileId) {
+  return "https://docs.google.com/spreadsheets/d/" + encodeURIComponent(fileId) + "/edit";
+}
+
+function escapeQueryValue_(value) {
+  return String(value).replace(/\\\\/g, "\\\\\\\\").replace(/'/g, "\\\\'");
 }
 
 function jsonResponse_(payload) {
